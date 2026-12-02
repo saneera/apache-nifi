@@ -25,6 +25,7 @@ NIFI_USER="${SINGLE_USER_CREDENTIALS_USERNAME:-${NIFI_ADMIN_USERNAME:-}}"
 NIFI_PASSWORD="${SINGLE_USER_CREDENTIALS_PASSWORD:-${NIFI_ADMIN_PASSWORD:-}}"
 
 CHECK_PG="${RPG_CHECK_PG:-root}"                         # check RPGs under this process group (and below)
+# RPG_CHECK_DEBUG=true prints the start of NiFi's status response (to see its shape when something is off)
 AUTO_FIX="${AUTO_FIX:-true}"
 RESTART_STUCK="${RESTART_STUCK:-false}"
 STUCK_QUEUE_THRESHOLD="${STUCK_QUEUE_THRESHOLD:-1}"      # queued FlowFiles in front of the RPG that count as stuck
@@ -34,6 +35,15 @@ FIX_WAIT_SECONDS="${FIX_WAIT_SECONDS:-30}"               # wait after a fix befo
 #########################################
 # Logging
 #########################################
+
+# If the script stops on an error, say so (the cause is logged just above)
+on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ] && [ "${RESULT_PRINTED:-false}" != "true" ]; then
+    echo "[ERROR] $(date +"%Y-%m-%d %H:%M:%S")  RPG check stopped with an error (exit code $rc)${STEP:+ while $STEP}" >&2
+  fi
+}
+trap on_exit EXIT
 
 # Current date and time for log lines
 timestamp() { date +"%Y-%m-%d %H:%M:%S"; }
@@ -102,8 +112,9 @@ read_status() {
 # All RPGs from a status response: id, name, sent (last 5 min), transmission status
 rpgs_from_status() {
   jq -c '[.. | objects | .remoteProcessGroupStatusSnapshots? // empty | .[]
-          | (.remoteProcessGroupStatusSnapshot // .)
-          | {id, name, targetUri, sent: (.flowFilesSent // 0), status: (.transmissionStatus // "")}]
+          | .remoteProcessGroupStatusSnapshot
+          | select(type == "object" and (.id | type) == "string")
+          | {id, name, targetUri, sent: ((.flowFilesSent // 0) | tonumber? // 0), status: (.transmissionStatus // "")}]
          | unique_by(.id)'
 }
 
@@ -111,7 +122,8 @@ rpgs_from_status() {
 queues_from_status() {
   jq -c '[.. | objects | .connectionStatusSnapshots? // empty | .[]
           | (.connectionStatusSnapshot // .)
-          | {d: .destinationId, q: (.flowFilesQueued // 0)}]
+          | select(type == "object" and (.destinationId | type) == "string")
+          | {d: .destinationId, q: ((.flowFilesQueued // 0) | tonumber? // 0)}]
          | group_by(.d) | map({key: .[0].d, value: (map(.q) | add)}) | from_entries'
 }
 
@@ -159,16 +171,29 @@ log_section "Remote Process Group check"
 log_info "NIFI_URL      : $NIFI_URL"
 log_info "Checking under: $CHECK_PG   AUTO_FIX=$AUTO_FIX  RESTART_STUCK=$RESTART_STUCK"
 
+STEP="logging in"
 authenticate
 
+STEP="reading the status of $CHECK_PG"
 STATUS1=$(read_status)
+if [ "${RPG_CHECK_DEBUG:-false}" = "true" ]; then
+  log_info "Status response (first 3000 chars): ${STATUS1:0:3000}"
+fi
+STEP="reading RPGs from the status"
 RPGS=$(echo "$STATUS1" | rpgs_from_status)
+HIDDEN=$(echo "$STATUS1" | jq '[.. | objects | .remoteProcessGroupStatusSnapshots? // empty | .[]
+                                | select(.remoteProcessGroupStatusSnapshot == null)] | length')
+if [ "$HIDDEN" -gt 0 ]; then
+  log_warn "$HIDDEN RPG(s) can't be read by this NiFi user and are not checked (give it 'view the component')"
+fi
+STEP="reading connection queues from the status"
 QUEUES1=$(echo "$STATUS1" | queues_from_status)
 COUNT=$(echo "$RPGS" | jq 'length')
 log_info "Remote Process Groups found: $COUNT"
 
 if [ "$COUNT" -eq 0 ]; then
   log_section "Result: no Remote Process Groups - nothing to check"
+  RESULT_PRINTED=true
   exit 0
 fi
 
@@ -177,6 +202,7 @@ fi
 QUEUES2="{}"
 NEED_RECHECK=false
 DETAILS="{}"
+STEP="reading RPG details"
 while read -r id; do
   rpg=$(read_rpg "$id")
   DETAILS=$(jq -c --arg id "$id" --argjson r "$rpg" '. + {($id): $r}' <<< "$DETAILS")
@@ -198,6 +224,7 @@ fi
 OK=0
 FIXED=0
 BAD=0
+STEP="checking RPGs"
 
 while read -r id; do
   rpg=$(jq -c --arg id "$id" '.[$id]' <<< "$DETAILS")
@@ -264,6 +291,7 @@ while read -r id; do
 done < <(echo "$DETAILS" | jq -r 'keys[]')
 
 log_section "Result: OK=$OK  FIXED=$FIXED  PROBLEMS=$BAD"
+RESULT_PRINTED=true
 if [ "$BAD" -gt 0 ]; then
   log_error "$BAD Remote Process Group(s) need attention - see PROBLEM lines above"
   exit 1
