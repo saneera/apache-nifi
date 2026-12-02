@@ -1,0 +1,54 @@
+# RPG health check - runs rpg-check.sh every 5 minutes against this side's NiFi.
+#
+# Checks every Remote Process Group: transmission on, no auth/validation issues, remote ports there and running,
+# and data not stuck in front of it. Turns transmission back on when it's simply off (AUTO_FIX).
+# A run that finds a problem it can't fix ends as Failed, so it shows in Argo CD / kubectl get jobs.
+#
+# It reads the same settings as the deployer Job (NIFI_URL + credentials): keep envFrom identical to deployer-job.yaml.
+# Names are short; each overlay adds its prefix (e.g. nifi-red-) via namePrefix.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rpg-check
+spec:
+  schedule: "*/5 * * * *"           # every 5 minutes
+  concurrencyPolicy: Forbid         # never two checks at once
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3         # keep the last failed runs to read their logs
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240    # a check never runs into the next one
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            sidecar.istio.io/inject: "false"
+            app.kubernetes.io/name: rpg-check
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false   # only calls NiFi
+          containers:
+            - name: rpg-check
+              image: nifi-toolkit-image
+              command: ["/bin/bash", "/scripts/rpg-check.sh"]
+              envFrom:                           # same as deployer-job.yaml
+                - configMapRef:
+                    name: flow-deploy-env
+                - secretRef:
+                    name: flow-deploy-auth
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: rpg-check-script
+                  mountPath: /scripts
+          volumes:
+            - name: rpg-check-script
+              configMap:
+                name: rpg-check-script
+                defaultMode: 0755
