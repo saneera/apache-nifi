@@ -31,7 +31,12 @@ set -euo pipefail
 # 13. Registry versions get the deploy time (not the dev export's timestamp), author DEPLOY_AUTHOR and a comment
 #     (file name, hash, GIT_COMMIT if set)
 # 14. Remote Process Groups are set to TRANSMITTING after the flow starts (ENABLE_RPG_TRANSMISSION, RPG_WAIT_SECONDS)
-# 15. A deployed flow is stopped (waiting for running work to finish) and then started (RESTART_FLOW)
+# 15. After RPG transmission is on, a deployed flow is stopped (waiting for running work to finish) and started again
+#     (RESTART_FLOW)
+# 16. After a deployment, RPG transmission is only (re)started once NiFi has refreshed each RPG from the remote NiFi.
+#     The flow file comes from dev, so its RPG ports still point at the dev remote ports until that refresh matches
+#     them by name; starting before it left FlowFiles stuck in front of the RPG until a manual stop/start.
+#     Afterwards each RPG port is checked and logged (RPG_REFRESH_WAIT_SECONDS)
 #########################################
 
 #########################################
@@ -59,6 +64,7 @@ ENABLE_RPG_TRANSMISSION="${ENABLE_RPG_TRANSMISSION:-true}"   # turn on Remote Pr
 RPG_WAIT_SECONDS="${RPG_WAIT_SECONDS:-120}"                 # how long to keep trying (remote NiFi may still be starting)
 RESTART_FLOW="${RESTART_FLOW:-true}"                         # stop the flow, then start it, after each deployment
 FLOW_STOP_WAIT_SECONDS="${FLOW_STOP_WAIT_SECONDS:-120}"      # how long to wait for running work to finish when stopping
+RPG_REFRESH_WAIT_SECONDS="${RPG_REFRESH_WAIT_SECONDS:-180}"  # how long to wait for NiFi to refresh RPGs after a deployment
 
 POSITION_STEP="${POSITION_STEP:-400}"   # horizontal gap between new process groups
 
@@ -696,17 +702,113 @@ update_pg_comments() {
 }
 
 #########################################
+# Remote Process Group refresh / port check
+#########################################
+
+# RPG ids inside this process group (also inside child groups)
+list_rpg_ids() {
+  api GET "$NIFI_URL/nifi-api/flow/process-groups/$PG_ID/status?recursive=true" -H "$AUTH_HEADER" |
+    jq -r '[.. | objects | .remoteProcessGroupStatusSnapshots? // empty | .[]
+            | (.remoteProcessGroupStatusSnapshot.id // .id) | select(type == "string")] | unique | .[]'
+}
+
+# When NiFi last refreshed one RPG from the remote NiFi ("" if never)
+rpg_refreshed_at() {
+  api GET "$NIFI_URL/nifi-api/remote-process-groups/$1" -H "$AUTH_HEADER" | jq -r '.component.flowRefreshed // ""'
+}
+
+# Remember each RPG's last refresh time before the deployment changes the flow
+remember_rpg_refresh() {
+  local id
+  RPG_REFRESH_BEFORE="{}"
+  [ -n "${PG_ID:-}" ] || return 0
+  for id in $(list_rpg_ids 2>/dev/null || true); do
+    RPG_REFRESH_BEFORE=$(jq -c --arg id "$id" --arg t "$(rpg_refreshed_at "$id" 2>/dev/null || true)" \
+      '. + {($id): $t}' <<< "$RPG_REFRESH_BEFORE")
+  done
+}
+
+# Wait until NiFi has refreshed every RPG of this flow from the remote NiFi after the deployment
+# (that refresh is what points the RPG ports at the right remote ports)
+wait_for_rpg_refresh() {
+  local ids id t before pending waited=0 step
+  step=$(( POLL_SECONDS > 0 ? POLL_SECONDS : 1 ))
+  ids=$(list_rpg_ids)
+  log_info "Waiting for NiFi to refresh $(echo "$ids" | grep -c . || true) RPG(s) from $TARGET_RPG_URL before starting transmission"
+  while true; do
+    pending=0
+    for id in $ids; do
+      t=$(rpg_refreshed_at "$id" 2>/dev/null || true)
+      before=$(jq -r --arg id "$id" '.[$id] // ""' <<< "$RPG_REFRESH_BEFORE")
+      if [ -z "$t" ] || [ "$t" = "$before" ]; then pending=$((pending + 1)); fi
+    done
+    if [ "$pending" -eq 0 ]; then
+      log_info "RPGs refreshed from the remote NiFi (after ${waited}s)"
+      return 0
+    fi
+    if [ "$waited" -ge "$RPG_REFRESH_WAIT_SECONDS" ]; then
+      log_warn "$pending RPG(s) not refreshed after ${RPG_REFRESH_WAIT_SECONDS}s - starting transmission anyway (check the RPG in NiFi)"
+      return 0
+    fi
+    log_info "Still waiting for $pending RPG(s) to refresh... (${waited}s/${RPG_REFRESH_WAIT_SECONDS}s)"
+    sleep "$POLL_SECONDS"
+    waited=$((waited + step))
+  done
+}
+
+# Log every RPG port of this flow (exists on the remote NiFi, transmitting) and warn about the ones that won't send
+check_rpg_ports() {
+  local id rpg bad=0
+  for id in $(list_rpg_ids); do
+    rpg=$(api GET "$NIFI_URL/nifi-api/remote-process-groups/$id" -H "$AUTH_HEADER")
+    log_info "RPG $(echo "$rpg" | jq -r '.component.name // .component.targetUris') -> $(echo "$rpg" | jq -r '.component.targetUris // ""'): transmitting=$(echo "$rpg" | jq -r '.component.transmitting // false')"
+    while IFS= read -r line; do
+      [ -n "$line" ] && log_info "    $line"
+    done <<< "$(echo "$rpg" | jq -r '[.component.contents.inputPorts[]?, .component.contents.outputPorts[]?]
+                                     | map(select(.connected == true))[]
+                                     | "port \(.name): exists=\(.exists) transmitting=\(.transmitting)"')"
+    if echo "$rpg" | jq -e '(.component.transmitting // false) == false
+          or ([.component.contents.inputPorts[]?, .component.contents.outputPorts[]?]
+              | map(select(.connected == true and (.exists == false or .transmitting != true))) | length > 0)' > /dev/null; then
+      bad=$((bad + 1))
+    fi
+  done
+  if [ "$bad" -gt 0 ]; then
+    log_warn "$bad RPG(s) of $FLOW_NAME are not fully transmitting - check them in NiFi (bulletins on the RPG)"
+  else
+    log_info "All RPG ports of $FLOW_NAME are transmitting"
+  fi
+}
+
+#########################################
 # Remote Process Group transmission
 #########################################
 
 # Turn on transmission for every Remote Process Group in the flow (starting the group doesn't do it)
 enable_rpg_transmission() {
   local RPG_COUNT PAYLOAD ERR waited=0 step="${RPG_RETRY_SECONDS:-10}"
-  [ "$START_FLOW" = "true" ] && [ "$ENABLE_RPG_TRANSMISSION" = "true" ] || return 0
+  if [ "$START_FLOW" != "true" ] || [ "$ENABLE_RPG_TRANSMISSION" != "true" ]; then
+    log_info "RPG transmission not changed (START_FLOW=$START_FLOW, ENABLE_RPG_TRANSMISSION=$ENABLE_RPG_TRANSMISSION)"
+    return 0
+  fi
 
   RPG_COUNT=$(jq '[.. | objects | .remoteProcessGroups? // empty | .[]] | length' "$FLOW_FILE")
   RPG_COUNT=$(to_int "$RPG_COUNT" 0)
-  [ "$RPG_COUNT" -gt 0 ] || return 0
+  if [ "$RPG_COUNT" -eq 0 ]; then
+    log_info "$FLOW_NAME has no Remote Process Groups - nothing to enable"
+    return 0
+  fi
+
+  # After a deployment: wait for NiFi to refresh the RPGs from the remote NiFi, then stop transmission so the
+  # start below uses the refreshed (correct) remote ports
+  if [ "${RPG_JUST_DEPLOYED:-false}" = "true" ]; then
+    wait_for_rpg_refresh
+    log_info "Stopping RPG transmission before starting it with the refreshed remote ports"
+    api PUT "$NIFI_URL/nifi-api/remote-process-groups/process-group/$PG_ID/run-status" \
+      -H "$AUTH_HEADER" -H "Content-Type: application/json" \
+      -d '{"revision":{"version":0},"state":"STOPPED","disconnectedNodeAcknowledged":false}' > /dev/null 2>&1 || true
+    sleep "$POLL_SECONDS"
+  fi
 
   log_info "Enabling transmission on $RPG_COUNT Remote Process Group(s) -> $TARGET_RPG_URL"
   PAYLOAD='{"revision":{"version":0},"state":"TRANSMITTING","disconnectedNodeAcknowledged":false}'
@@ -750,7 +852,7 @@ stop_pg_and_wait() {
     threads=$(to_int "$(api GET "$NIFI_URL/nifi-api/flow/process-groups/$PG_ID/status" -H "$AUTH_HEADER" |
       jq '.processGroupStatus.aggregateSnapshot.activeThreadCount // 0')" 0)
     if [ "$threads" -eq 0 ]; then
-      log_info "$FLOW_NAME stopped"
+      log_info "$FLOW_NAME stopped (no work running, waited ${waited}s)"
       return 0
     fi
     if [ "$waited" -ge "$FLOW_STOP_WAIT_SECONDS" ]; then
@@ -763,6 +865,22 @@ stop_pg_and_wait() {
   done
 }
 
+# Restart the flow (stop, wait, start) - done last, after RPG transmission is on
+restart_flow() {
+  if [ "$START_FLOW" != "true" ]; then
+    log_info "Restart of $FLOW_NAME skipped (START_FLOW=false)"
+    return 0
+  fi
+  if [ "$RESTART_FLOW" != "true" ]; then
+    log_info "Restart of $FLOW_NAME skipped (RESTART_FLOW=false)"
+    return 0
+  fi
+  log_info "Restarting $FLOW_NAME (stop -> wait -> start)"
+  stop_pg_and_wait
+  control_pg_state
+  log_info "Restart of $FLOW_NAME done"
+}
+
 # Start or stop the process group
 control_pg_state() {
 
@@ -772,11 +890,6 @@ control_pg_state() {
     STATE="STOPPED"
   fi
 
-  # Stop first, then start: the whole flow restarts cleanly on the new version
-  if [ "$STATE" = "RUNNING" ] && [ "$RESTART_FLOW" = "true" ]; then
-    stop_pg_and_wait
-  fi
-
   log_info "Setting process group state: $STATE"
 
   PAYLOAD=$(jq -n \
@@ -784,10 +897,31 @@ control_pg_state() {
     --arg state "$STATE" \
     '{id:$id,state:$state}')
 
-  RESPONSE=$(api PUT "$NIFI_URL/nifi-api/flow/process-groups/$PG_ID" \
-    -H "$AUTH_HEADER" \
-    -H "Content-Type: application/json" \
-    -d "$PAYLOAD")
+  # NiFi refuses (HTTP 409) to start a processor that is still finishing work from a stop or a version change:
+  # keep trying for up to FLOW_STOP_WAIT_SECONDS before giving up
+  local waited=0 step ERR
+  step=$(( POLL_SECONDS > 0 ? POLL_SECONDS : 1 ))
+  while true; do
+    if ERR=$(api PUT "$NIFI_URL/nifi-api/flow/process-groups/$PG_ID" \
+        -H "$AUTH_HEADER" \
+        -H "Content-Type: application/json" \
+        -d "$PAYLOAD" 2>&1 >/dev/null); then
+      if [ "$waited" -gt 0 ]; then
+        log_info "$FLOW_NAME is now $STATE (after ${waited}s of retries)"
+      else
+        log_info "$FLOW_NAME is now $STATE"
+      fi
+      return 0
+    fi
+    if [ "$STATE" != "RUNNING" ] || ! echo "$ERR" | grep -q "HTTP 409" || [ "$waited" -ge "$FLOW_STOP_WAIT_SECONDS" ]; then
+      echo "$ERR" >&2
+      log_error "Could not set $FLOW_NAME to $STATE (tried for ${waited}s)"
+      exit 1
+    fi
+    log_info "$FLOW_NAME is still finishing work - start retried in ${POLL_SECONDS}s"
+    sleep "$POLL_SECONDS"
+    waited=$((waited + step))
+  done
 }
 
 #########################################
@@ -928,6 +1062,32 @@ enable_controller_services() {
 }
 
 #########################################
+# Flow files
+#########################################
+
+# Stop before deploying anything if two files contain the same flow name: they would overwrite each other
+# in the Registry and in NiFi, and a new version would be uploaded on every run
+check_duplicate_flow_names() {
+  local f DUPS
+  log_info "Flow files in $FLOWS_DIR:"
+  for f in "$FLOWS_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    log_info "  $(basename "$f") -> $(jq -r '.flowContents.name // .header.flowName // "?"' "$f")"
+  done
+  DUPS=$(for f in "$FLOWS_DIR"/*.json; do
+           [ -e "$f" ] || continue
+           jq -r --arg file "$(basename "$f")" '[(.flowContents.name // .header.flowName // "?"), $file] | @tsv' "$f"
+         done | awk -F'\t' '{ files[$1] = files[$1] (files[$1] ? ", " : "") $2; n[$1]++ }
+                            END { for (k in n) if (n[k] > 1) print k ": " files[k] }')
+  if [ -n "$DUPS" ]; then
+    log_error "These files contain the SAME flow name, so they would overwrite each other (new version every run):"
+    while IFS= read -r line; do log_error "  $line"; done <<< "$DUPS"
+    log_error "Fix: keep one file per flow, or re-export the wrong one from its own process group. Nothing was deployed."
+    exit 1
+  fi
+}
+
+#########################################
 # Main
 #########################################
 
@@ -951,16 +1111,19 @@ get_next_position
 cache_registry_flows
 build_param_json
 
+check_duplicate_flow_names
+
 for ORIGINAL_FLOW in "$FLOWS_DIR"/*.json; do
 
   [ -e "$ORIGINAL_FLOW" ] || continue
 
   FLOW_NAME=$(jq -r '.flowContents.name // .header.flowName' "$ORIGINAL_FLOW")
   CURRENT_FLOW="$FLOW_NAME"
+  RPG_JUST_DEPLOYED=false
 
   TOTAL_FLOWS=$(( TOTAL_FLOWS + 1 ))
 
-  log_section "Processing $FLOW_NAME"
+  log_section "Processing $FLOW_NAME ($(basename "$ORIGINAL_FLOW"))"
 
   prepare_flow "$ORIGINAL_FLOW"
   inject_parameters
@@ -1005,6 +1168,9 @@ for ORIGINAL_FLOW in "$FLOWS_DIR"/*.json; do
     update_registry_hash
   fi
 
+  remember_rpg_refresh               # RPG refresh times before this deployment changes them
+  RPG_JUST_DEPLOYED=true
+
   if [ -z "$PG_ID" ]; then
     import_flow
     find_pg
@@ -1016,8 +1182,17 @@ for ORIGINAL_FLOW in "$FLOWS_DIR"/*.json; do
 
   enable_controller_services
   update_parameter_contexts
+  log_info "Step 1/3: start $FLOW_NAME"
   control_pg_state
+  log_info "Step 2/3: RPG transmission for $FLOW_NAME"
   enable_rpg_transmission
+  log_info "Step 3/3: restart $FLOW_NAME"
+  restart_flow
+  if [ "$START_FLOW" = "true" ] && [ "$ENABLE_RPG_TRANSMISSION" = "true" ] && \
+     [ "$(jq '[.. | objects | .remoteProcessGroups? // empty | .[]] | length' "$FLOW_FILE")" != "0" ]; then
+    log_info "Check: RPG ports of $FLOW_NAME"
+    check_rpg_ports
+  fi
 
   DEPLOYED_FLOWS=$(( DEPLOYED_FLOWS + 1 ))
 
