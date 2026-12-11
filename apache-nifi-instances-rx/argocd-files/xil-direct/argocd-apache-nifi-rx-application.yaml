@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: apache-nifi
+  namespace: argocd
+  annotations:
+spec:
+  project: inspire
+  source:
+    repoURL: https://10.208.185.198:9031/root/hfc2-deploy-xil.git   # VERIFY host/port
+    targetRevision: develop
+    path: INSPIRE/Base/DeployandDevt/apache-nifi-instances/env/xil-direct/rx   # VERIFY
+  destination:
+    server: https://172.27.3.14:6443   # VERIFY
+    namespace: inspire-xilrelease
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: true
+    syncOptions:
+      - CreateNamespace=true

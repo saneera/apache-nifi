@@ -1,0 +1,140 @@
+# Only the bottom part of logback.xml was readable in the video; the top is the
+# NiFi 2.x default. Diff against your real file before using.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nifi-logback
+data:
+  logback.xml: |
+    <?xml version="1.0" encoding="UTF-8"?>
+    <configuration scan="true" scanPeriod="30 seconds">
+        <shutdownHook class="ch.qos.logback.core.hook.DefaultShutdownHook" />
+
+        <contextListener class="ch.qos.logback.classic.jul.LevelChangePropagator">
+            <resetJUL>true</resetJUL>
+        </contextListener>
+
+        <appender name="APP_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+            <file>${org.apache.nifi.logging.logDirectory}/nifi-app.log</file>
+            <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+                <fileNamePattern>${org.apache.nifi.logging.logDirectory}/nifi-app_%d{yyyy-MM-dd_HH}.%i.log</fileNamePattern>
+                <maxFileSize>500MB</maxFileSize>
+                <maxHistory>30</maxHistory>
+                <totalSizeCap>10GB</totalSizeCap>
+                <cleanHistoryOnStart>true</cleanHistoryOnStart>
+            </rollingPolicy>
+            <immediateFlush>true</immediateFlush>
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%date %level [%thread] %logger{40} %msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <appender name="USER_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+            <file>${org.apache.nifi.logging.logDirectory}/nifi-user.log</file>
+            <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+                <fileNamePattern>${org.apache.nifi.logging.logDirectory}/nifi-user_%d.log</fileNamePattern>
+                <maxHistory>30</maxHistory>
+            </rollingPolicy>
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%date %level [%thread] %logger{40} %msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <appender name="REQUEST_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+            <file>${org.apache.nifi.logging.logDirectory}/nifi-request.log</file>
+            <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+                <fileNamePattern>${org.apache.nifi.logging.logDirectory}/nifi-request_%d.log</fileNamePattern>
+                <maxHistory>30</maxHistory>
+            </rollingPolicy>
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <appender name="BOOTSTRAP_FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+            <file>${org.apache.nifi.logging.logDirectory}/nifi-bootstrap.log</file>
+            <rollingPolicy class="ch.qos.logback.core.rolling.TimeBasedRollingPolicy">
+                <fileNamePattern>${org.apache.nifi.logging.logDirectory}/nifi-bootstrap_%d.log</fileNamePattern>
+                <maxHistory>5</maxHistory>
+            </rollingPolicy>
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%date %level [%thread] %logger{40} %msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%date %level [%thread] %logger{40} %msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <appender name="DEDICATED_CONSOLE" class="ch.qos.logback.core.ConsoleAppender">   <!-- VERIFY name -->
+            <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+                <pattern>%date %level [%thread] %logger{40} %msg%n</pattern>
+            </encoder>
+        </appender>
+
+        <!-- valid logging levels: TRACE, DEBUG, INFO, WARN, ERROR -->
+        <logger name="org.apache.nifi" level="INFO"/>
+        <logger name="org.apache.nifi.processors" level="WARN"/>
+        <logger name="org.apache.nifi.processors.standard.LogAttribute" level="INFO"/>
+        <logger name="org.apache.nifi.processors.standard.LogMessage" level="INFO"/>
+        <logger name="org.apache.nifi.controller.repository.StandardProcessSession" level="WARN" />
+
+        <!-- These log messages would normally go to the USER_FILE log, but they belong in the APP_FILE log -->
+        <logger name="org.apache.nifi.web.security.requests" level="INFO" additivity="false">
+            <appender-ref ref="APP_FILE"/>
+        </logger>
+
+        <!-- Logger for capturing user events. -->
+        <logger name="org.apache.nifi.web.security" level="INFO" additivity="false">
+            <appender-ref ref="USER_FILE"/>
+        </logger>
+        <logger name="org.apache.nifi.web.api.config" level="INFO" additivity="false">
+            <appender-ref ref="USER_FILE"/>
+        </logger>
+        <logger name="org.apache.nifi.authorization" level="INFO" additivity="false">
+            <appender-ref ref="USER_FILE"/>
+        </logger>
+        <logger name="org.apache.nifi.cluster.authorization" level="INFO" additivity="false">
+            <appender-ref ref="USER_FILE"/>
+        </logger>
+        <logger name="org.apache.nifi.web.filter.RequestLogger" level="INFO" additivity="false">
+            <appender-ref ref="USER_FILE"/>
+        </logger>
+
+        <!-- Web Server Request Log -->
+        <logger name="org.apache.nifi.web.server.RequestLog" level="INFO" additivity="false">
+            <appender-ref ref="REQUEST_FILE"/>
+        </logger>
+
+        <!--
+            Logger for capturing Bootstrap logs and NiFi's standard error and standard out.
+        -->
+        <logger name="org.apache.nifi.bootstrap" level="INFO" additivity="false">
+            <appender-ref ref="BOOTSTRAP_FILE" />
+        </logger>
+        <logger name="org.apache.nifi.bootstrap.Command" level="INFO" additivity="false">
+            <appender-ref ref="CONSOLE" />
+            <appender-ref ref="BOOTSTRAP_FILE" />
+        </logger>
+
+        <!-- Everything written to NiFi's Standard Out will be logged with the logger org.apache.nifi.StdOut at INFO level -->
+        <logger name="org.apache.nifi.StdOut" level="INFO" additivity="false">
+            <appender-ref ref="BOOTSTRAP_FILE" />
+        </logger>
+
+        <!-- Everything written to NiFi's Standard Error will be logged with the logger org.apache.nifi.StdErr at ERROR level -->
+        <logger name="org.apache.nifi.StdErr" level="ERROR" additivity="false">
+            <appender-ref ref="BOOTSTRAP_FILE" />
+        </logger>
+
+        <root level="INFO">
+            <appender-ref ref="APP_FILE" />
+        </root>
+
+        <root level="INFO">
+            <appender-ref ref="DEDICATED_CONSOLE" />   <!-- VERIFY -->
+        </root>
+
+    </configuration>

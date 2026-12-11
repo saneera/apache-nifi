@@ -1,0 +1,10 @@
+resources:
+  - configmap.yaml
+  - configmap-ssl.yaml
+  - nifi-ss.yaml
+  - nifi-data-pv.yaml
+  - nifi-data-pvc.yaml
+  - service-headless.yaml
+  - service.yaml
+  - configmap-logback.yaml
+  - storageclass.yaml

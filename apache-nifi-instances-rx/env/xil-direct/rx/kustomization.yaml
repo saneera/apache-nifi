@@ -1,0 +1,180 @@
+namespace: inspire-xilrelease
+
+# Appended to every name: nifi-cm -> nifi-cm-rx, nifi-headless -> nifi-headless-rx, ...
+nameSuffix: -rx
+
+images:
+  - name: nifi-image
+    newName: docker-group.xil-nexus-repo:9042/apache/nifi
+    newTag: 2.7.2
+  - name: busybox-image
+    newName: docker-group.xil-nexus-repo:9042/babcock/busybox
+    newTag: latest
+
+resources:
+  - tls-secret.yaml
+  - ../../../base-manifests
+  - nifi-statefulset.yaml   # check: must NOT be a second StatefulSet named "nifi"
+  - nifi-scrape-tls.yaml
+
+configMapGenerator:
+  - name: nifi-vars          # becomes nifi-vars-rx
+    envs:
+      - env.properties
+
+generatorOptions:
+  disableNameSuffixHash: true
+
+secretGenerator:
+  - name: nifi-auth          # becomes nifi-auth-rx; the StatefulSet secretRef is renamed to match
+    envs:
+      - env-auth.properties
+
+# All selectors below use the ORIGINAL (un-suffixed) names.
+# Kustomize matches a selector against a resource's original or current name,
+# so these keep working regardless of nameSuffix.
+replacements:
+  # ---- NodePort service: port / targetPort / nodePort = NODE_PORT ----
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NODE_PORT
+    targets:
+      - select:
+          kind: Service
+          name: nifi
+        fieldPaths:
+          - spec.ports.[name=https].nodePort
+          - spec.ports.[name=https].port
+          - spec.ports.[name=https].targetPort
+
+  # ---- NiFi listens on NODE_PORT ----
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NODE_PORT
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_WEB_HTTPS_PORT
+
+  # ---- Headless service cluster port ----
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NIFI_CLUSTER_NODE_PROTOCOL_PORT
+    targets:
+      - select:
+          kind: Service
+          name: nifi-headless
+        fieldPaths:
+          - spec.ports.[name=cluster].port
+          - spec.ports.[name=cluster].targetPort
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_CLUSTER_NODE_PROTOCOL_PORT
+
+  # ---- Headless service final name -> pod env (used to build the pod FQDN) ----
+  - source:
+      kind: Service
+      name: nifi-headless
+      fieldPath: metadata.name
+    targets:
+      - select:
+          kind: StatefulSet
+          name: nifi
+        fieldPaths:
+          - spec.template.spec.containers.[name=nifi].env.[name=NIFI_HEADLESS_SERVICE].value
+
+  # ---- Site-to-site ----
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NIFI_REMOTE_INPUT_SECURE
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_REMOTE_INPUT_SECURE
+
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.S2S_PORT
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_REMOTE_INPUT_SOCKET_PORT
+
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NODE_HOST
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_REMOTE_INPUT_HOST
+
+  # ---- Web proxy host = NODE_HOST:NODE_PORT ----
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NODE_HOST
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_WEB_PROXY_HOST
+        options:
+          delimiter: ":"
+          index: 0
+
+  - source:
+      kind: ConfigMap
+      name: nifi-vars
+      fieldPath: data.NODE_PORT
+    targets:
+      - select:
+          kind: ConfigMap
+          name: nifi-cm
+        fieldPaths:
+          - data.NIFI_WEB_PROXY_HOST
+        options:
+          delimiter: ":"
+          index: 1
+
+
+patches:
+
+  - path: affinity.yaml
+    target:
+      kind: StatefulSet
+      name: nifi
+
+  - path: configmap-ssl-patch.yaml
+    target:
+      kind: ConfigMap
+      name: nifi-ssl-cm
+
+  - target:
+      version: v1
+      kind: PersistentVolume
+      name: nifi-data-volume
+    patch: |
+      - op: add
+        path: /spec/claimRef/namespace
+        value: inspire-xilrelease
+
+      - op: replace
+        path: /spec/hostPath/path
+        value: /home/Developer/data/nifi-rx

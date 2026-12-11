@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: nifi-rx-scrape-tls
+type: Opaque
+data:
+  ca.crt: <base64 - not readable in video>
+  tls.crt: <base64 - not readable in video>
+  tls.key: <base64 - not readable in video>

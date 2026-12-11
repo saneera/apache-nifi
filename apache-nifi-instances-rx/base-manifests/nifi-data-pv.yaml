@@ -1,0 +1,19 @@
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nifi-data-volume
+  labels:
+    volume: nifi-data-volume
+spec:
+  claimRef:
+    name: nifi-data-pvc
+  capacity:
+    storage: 5Gi
+  accessModes:
+    - ReadWriteOnce
+  hostPath:
+    path: "/home/Developer/data/nifi/data/"
+    type: "DirectoryOrCreate"
+  storageClassName: local-storage-nifi
+  persistentVolumeReclaimPolicy: Retain

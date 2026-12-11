@@ -1,0 +1,133 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nifi
+spec:
+  serviceName: nifi-headless
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      app: nifi
+  template:
+    metadata:
+      labels:
+        app: nifi
+    spec:
+      setHostnameAsFQDN: false
+      enableServiceLinks: false
+      dnsPolicy: ClusterFirstWithHostNet
+      initContainers:
+        - name: init-nifi-data
+          image: busybox-image
+          command: [ "sh", "-c" ]
+          args:
+            - |
+              set -eux
+
+              mkdir -p /opt/nifi/data/conf \
+                       /opt/nifi/data/state \
+                       /opt/nifi/data/flowfile_repository \
+                       /opt/nifi/data/content_repository \
+                       /opt/nifi/data/provenance_repository \
+                       /opt/nifi/data/database_repository
+
+              # if flow.json.gz accidentally became a directory earlier, remove it
+              if [ -d /opt/nifi/data/conf/flow.json.gz ]; then
+                rm -rf /opt/nifi/data/conf/flow.json.gz
+              fi
+          volumeMounts:
+            - name: nifi-pvc
+              mountPath: /opt/nifi/data
+      containers:
+        - name: nifi
+          image: nifi-image
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8443
+              name: https
+            - containerPort: 11443
+              name: cluster
+            - containerPort: 30075
+              name: s2s-raw
+          command:
+            - /bin/sh
+            - -c
+            - |
+              /scripts/security.sh
+              /opt/nifi/scripts/start.sh
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NIFI_HOME
+              value: /opt/nifi/nifi-current
+            - name: NIFI_ZOOKEEPER_ROOT_NODE
+              value: /$(POD_NAMESPACE)
+            # set by the overlay replacement to the final headless Service name
+            - name: NIFI_HEADLESS_SERVICE
+              value: nifi-headless
+
+            - name: NIFI_CLUSTER_NODE_PROTOCOL_ADDRESS
+              value: $(POD_NAME).$(NIFI_HEADLESS_SERVICE).$(POD_NAMESPACE).svc.cluster.local
+
+            - name: NIFI_CLUSTER_NODE_ADDRESS
+              value: $(POD_NAME).$(NIFI_HEADLESS_SERVICE).$(POD_NAMESPACE).svc.cluster.local
+
+            - name: NIFI_WEB_HTTPS_HOST
+              value: $(POD_NAME).$(NIFI_HEADLESS_SERVICE).$(POD_NAMESPACE).svc.cluster.local
+
+          envFrom:
+            - configMapRef:
+                name: nifi-cm
+            - secretRef:
+                name: nifi-auth
+
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts/security.sh
+              subPath: security.sh
+
+            - name: nifi-tls
+              mountPath: /opt/nifi/certs
+
+            - name: nifi-pvc
+              mountPath: /opt/nifi/data
+
+            - name: logback
+              mountPath: /opt/nifi/nifi-current/conf/logback.xml
+              subPath: logback.xml
+
+      volumes:
+        - name: nifi-cm
+          configMap:
+            name: nifi-cm
+
+        - name: scripts
+          configMap:
+            name: nifi-ssl-cm
+            defaultMode: 0755
+
+        - name: nifi-tls
+          secret:
+            secretName: nifi-tls-secret
+
+        - name: nifi-pvc
+          persistentVolumeClaim:
+            claimName: nifi-data-pvc
+
+        - name: logback
+          configMap:
+            name: nifi-logback
+            items:
+              - key: logback.xml
+                path: logback.xml
