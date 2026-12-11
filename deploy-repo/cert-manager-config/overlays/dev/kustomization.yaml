@@ -1,0 +1,36 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+# NON-PROD ONLY: root CA and keystore password kept in git.
+# Put your shared root CA files in ./ca/ (tls.crt = CA cert, tls.key = CA key).
+generatorOptions:
+  disableNameSuffixHash: true   # cert-manager references these by fixed name
+
+secretGenerator:
+  - name: root-ca
+    namespace: cert-manager
+    type: kubernetes.io/tls
+    files:
+      - tls.crt=ca/tls.crt
+      - tls.key=ca/tls.key
+  - name: nifi-keystore-pass
+    namespace: nifi
+    literals:
+      - password=changeit-dev
+
+patches:
+  # Example: environment-specific hostnames for the NiFi certificate
+  - target:
+      kind: Certificate
+      name: nifi-tls
+    patch: |-
+      - op: replace
+        path: /spec/dnsNames
+        value:
+          - nifi
+          - nifi.nifi.svc
+          - nifi.nifi.svc.cluster.local
+          - nifi.dev.example.internal

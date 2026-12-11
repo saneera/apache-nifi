@@ -1,0 +1,12 @@
+# Signs certificates with your own root CA.
+# A ClusterIssuer reads its CA secret from the cert-manager namespace,
+# so the "root-ca" secret (tls.crt + tls.key) must live in "cert-manager".
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: root-ca-issuer
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  ca:
+    secretName: root-ca

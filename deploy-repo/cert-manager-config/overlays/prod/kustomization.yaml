@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+# PROD: do NOT keep the CA key or passwords in git.
+# Create these two secrets out-of-band before syncing:
+#   kubectl -n cert-manager create secret tls root-ca --cert=ca.crt --key=ca.key
+#   kubectl -n nifi create secret generic nifi-keystore-pass --from-literal=password='<strong-password>'
+
+patches:
+  - target:
+      kind: Certificate
+      name: nifi-tls
+    patch: |-
+      - op: replace
+        path: /spec/dnsNames
+        value:
+          - nifi
+          - nifi.nifi.svc
+          - nifi.nifi.svc.cluster.local
+          - nifi.prod.example.internal

@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Vendored upstream manifest: cert-manager v1.21.1
+# Source: https://github.com/cert-manager/cert-manager/releases/download/v1.21.1/cert-manager.yaml
+# Do NOT set "namespace:" here - the manifest also contains cluster-scoped
+# resources and kube-system leader-election roles that must keep their namespaces.
+resources:
+  - cert-manager.yaml

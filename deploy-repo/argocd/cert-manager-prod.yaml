@@ -1,0 +1,22 @@
+# Installs cert-manager itself (CRDs, controller, webhook, cainjector)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cert-manager-prod
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: <your-repo-url>
+    targetRevision: main
+    path: cert-manager/overlays/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cert-manager
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true   # cert-manager CRDs are too large for client-side apply

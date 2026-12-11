@@ -1,0 +1,37 @@
+# NiFi server + client certificate (client auth needed for NiFi -> NiFi mTLS)
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: nifi-tls
+  namespace: nifi
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  secretName: nifi-tls
+  duration: 2160h      # 90 days
+  renewBefore: 360h    # renew 15 days before expiry
+  commonName: nifi
+  dnsNames:
+    - nifi
+    - nifi.nifi.svc
+    - nifi.nifi.svc.cluster.local
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+    - client auth
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+  # Also produce keystore.p12 / truststore.p12 in the same secret
+  keystores:
+    pkcs12:
+      create: true
+      profile: Modern2023
+      passwordSecretRef:
+        name: nifi-keystore-pass
+        key: password
+  issuerRef:
+    name: root-ca-issuer
+    kind: ClusterIssuer
